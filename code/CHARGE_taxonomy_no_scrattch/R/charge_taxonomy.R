@@ -45,25 +45,39 @@ library(Matrix)
 
 
 ## NEW FUNCTION
-# Compact a CHARGE display widget after its traces and annotations are built.
-# These plots are saved for display, not for adding further R-side layers.
+# Compact a CHARGE widget while preserving the app's node-click lookup.
 compact_charge_constellation <- function(p) {
   if (!inherits(p, 'plotly')) stop('Expected a Plotly constellation widget.')
-  if (is.null(p$preRenderHook) && is.null(p$x$attrs) && is.null(p$x$visdat) &&
-      length(p$x$data) && !is.null(p$x$layout)) return(p)
-  p <- plotly::plotly_build(p)
-  if (!length(p$x$data) || is.null(p$x$layout)) {
+  built <- plotly::plotly_build(p)
+  if (!length(built$x$data) || is.null(built$x$layout)) {
     stop('The constellation did not build traces and a layout.')
   }
+
+  # These are already evaluated annotation values, not formulas or data closures.
+  annotations <- built$x$layout$annotations
+  p <- built
   p$x[c('attrs', 'visdat', 'cur_data', 'layoutAttrs')] <- NULL
-  p$preRenderHook <- NULL
-  # renderPlotly() explicitly calls plotly_build(), independently of the hook.
-  # Fail here, rather than write an artifact incompatible with this Plotly runtime.
+  if (length(annotations)) {
+    # The existing Shiny click handler reads layoutAttrs[[1]]$annotations.
+    # Keep that one entry only. Move, rather than copy, the rendered labels:
+    # Plotly appends pending annotations when building the display layout.
+    p$x$layout$annotations <- NULL
+    p$x$layoutAttrs <- list(charge_node_click = list(annotations = annotations))
+    # HTML export must also resolve the pending annotation list. Use the
+    # Plotly namespace function directly, not a closure over this call frame.
+    p$preRenderHook <- plotly::plotly_build
+  } else {
+    p$preRenderHook <- NULL
+  }
+
+  # Verify the render path does not move traces or lose/duplicate labels.
   check <- plotly::plotly_build(p)
   coords <- function(w) lapply(w$x$data, function(tr) list(x = tr$x, y = tr$y))
-  labels <- function(w) lapply(w$x$layout$annotations, function(a) a$text)
-  if (!isTRUE(all.equal(coords(p), coords(check), check.attributes = FALSE)) ||
-      !identical(labels(p), labels(check))) {
+  node.lookup <- function(w) lapply(w$x$layout$annotations, function(a) {
+    list(x = a$x, y = a$y, text = a$text)
+  })
+  if (!isTRUE(all.equal(coords(built), coords(check), check.attributes = FALSE)) ||
+      !isTRUE(all.equal(node.lookup(built), node.lookup(check)))) {
     stop('This Plotly version changes constellation coordinates or labels when rebuilding a compact widget.')
   }
   p
