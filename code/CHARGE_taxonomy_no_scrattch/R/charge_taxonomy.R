@@ -153,6 +153,7 @@ chargeTaxonomy <- function(AIT.anndata = NULL,
   } else {
     if(is.null(metadata)) stop("AIT.anndata or metadata must be provided to run chargeTaxonomy.")
   }
+  metadata <- as.data.frame(metadata)
   
   ##########################
   # hierarchy
@@ -162,40 +163,224 @@ chargeTaxonomy <- function(AIT.anndata = NULL,
     if(is.null(hierarchy)) stop("AIT.anndata or hierarchy must be provided to run chargeTaxonomy.")
   }
   
-  ##########################
-  # cluster_info
+  ####################################################
+  ###     BEGIN SECTION ON CLUSTER_INFO          #####
+  ####################################################
+  
   print("... define cluster information.")
-  metadata <- as.data.frame(metadata)
-  if (!length(hierarchy) || !all(hierarchy %in% names(metadata))) {
-    stop('CHARGE hierarchy fields must name columns in the observation metadata.')
+  # Read the embedded table without touching metadata.
+  embedded <- NULL
+  if (!is.null(AIT.anndata)) {
+    uns <- AIT.anndata$uns
+    if (inherits(uns, "python.builtin.dict")) {
+      embedded <- uns$get("cluster_info")
+    } else if (!is.null(uns)) {
+      embedded <- uns[["cluster_info"]]
+    }
+    if (inherits(embedded, "python.builtin.object")) {
+      embedded <- reticulate::py_to_r(embedded)
+    }
   }
-  cluster_vector <- metadata[[hierarchy[1L]]]
-  all_clusters   = unique(cluster_vector)
-  if(is.factor(all_clusters)) 
-    all_clusters = levels(droplevels(all_clusters))
-  cluster_info <- metadata[match(all_clusters, cluster_vector), hierarchy, drop = FALSE]
-  
-  # Rename anything called "_id" or "_label" to avoid breaking some scripts
-  hierarchy_old <- hierarchy
-  hierarchy <- gsub("_id","",hierarchy)
-  hierarchy <- gsub("_label","",hierarchy)
-  colnames(cluster_info) <- hierarchy
-  names(hierarchy_old) <- hierarchy
-  
+
+  use_embedded <- !is.null(embedded)
+  source_name <- if (use_embedded) "uns$cluster_info" else "obs metadata"
+  source_info <- if (use_embedded) {
+    as.data.frame(embedded)
+  } else {
+    as.data.frame(metadata)
+  }
+
+  requested <- as.character(hierarchy)
+  hierarchy <- sub("_(label|id)$", "", requested)
+
+  if (!length(hierarchy) || anyNA(hierarchy) ||
+      any(!nzchar(hierarchy)) || anyDuplicated(hierarchy)) {
+    stop("CHARGE needs a nonempty hierarchy with distinct levels.",
+         call. = FALSE)
+  }
+  if (!nrow(source_info) || anyDuplicated(names(source_info))) {
+    stop(source_name, " must have rows and unique column names.",
+         call. = FALSE)
+  }
+
+  label_source <- setNames(character(length(hierarchy)), hierarchy)
+
+  # With an embedded table, leave the original obs keys alone for
+  # downstream code. The table's aliases are resolved separately.
+  hierarchy_old <- setNames(requested, hierarchy)
+
+  for (level in hierarchy) {
+    label_col <- paste0(level, "_label")
+    aliases <- c(label_col, level)
+    if (level == "cluster") aliases <- c(aliases, "cluster_id")
+
+    found <- intersect(aliases, names(source_info))
+    if (!length(found)) {
+      stop(source_name, " is missing a column for ", level,
+           ". Expected one of: ", paste(aliases, collapse = ", "), ".",
+           call. = FALSE)
+    }
+    label_source[[level]] <- found[[1L]]
+
+    if (!use_embedded) {
+      obs_aliases <- unique(c(
+        intersect(hierarchy_old[[level]], aliases), aliases
+      ))
+      hierarchy_old[[level]] <- intersect(obs_aliases, names(source_info))[[1L]]
+    }
+  }
+
+  leaf <- hierarchy[[1L]]
+  leaf_values <- source_info[[label_source[[leaf]]]]
+  leaf_keys <- as.character(leaf_values)
+
+  if (anyNA(leaf_keys) || any(!nzchar(trimws(leaf_keys)))) {
+    stop(source_name, " contains missing or blank ", leaf, " labels.",
+         call. = FALSE)
+  }
+
+  # Preserve embedded table order. In the obs fallback, preserve factor order.
+  all_clusters <- if (!use_embedded && is.factor(leaf_values)) {
+    levels(droplevels(leaf_values))
+  } else {
+    unique(leaf_keys)
+  }
+
+  leaf_rows <- match(all_clusters, leaf_keys)
+  cluster_info <- data.frame(
+    sample_name = factor(paste0("i", seq_along(all_clusters)),
+                         levels = paste0("i", seq_along(all_clusters)))
+  )
+  extra_annotations <- list()
+
   ##########################
   # cluster colors/ids
   print("... add cluster ids and colors ")
-  ## NOTE: I'LL NEED TO UPDATE THIS PART ONCE I SORT OUT HOW TO EMBED CLUSTER 
-  ##       COLORS (AND CLUSTER ORDER?) WITHIN THE CLUSTER_INFO DATA FRAME
-  cluster_info$sample_name = paste0("i",1:dim(cluster_info)[1])
-  for (i in seq_len(ncol(cluster_info))){
-    cluster_info[,i] <- factor(cluster_info[,i],levels = unique(cluster_info[,i]))
-  }    
+
+  for (level in hierarchy) {
+    label_col <- paste0(level, "_label")
+    id_col    <- paste0(level, "_id")
+    color_col <- paste0(level, "_color")
+    extra_col <- paste0(level, "_cluster")
+
+    labels <- as.character(source_info[[label_source[[level]]]])
+    if (anyNA(labels) || any(!nzchar(trimws(labels)))) {
+      stop(source_name, " contains missing or blank ", level, " labels.",
+           call. = FALSE)
+    }
+
+    # A leaf must have the same parent on every row where it appears.
+    parent_map <- unique(data.frame(leaf = leaf_keys, label = labels))
+    if (anyDuplicated(parent_map$leaf)) {
+      stop(source_name, " has conflicting ", level,
+           " labels for the same ", leaf, ".", call. = FALSE)
+    }
+
+    out_labels <- labels[leaf_rows]
+    label_order <- unique(out_labels)
+
+    # Read annotations by label so repeated parent rows can share a value.
+    get_annotation <- function(nm, keys, key_order) {
+      if (!nm %in% names(source_info)) {
+        return(rep(NA_character_, length(key_order)))
+      }
+      values <- source_info[[nm]]
+      keep <- !is.na(values) & nzchar(trimws(as.character(values)))
+      pairs <- unique(data.frame(
+        key = keys[keep],
+        value = values[keep],
+        stringsAsFactors = FALSE
+      ))
+      if (anyDuplicated(pairs$key)) {
+        stop(source_name, " has conflicting values in ", nm, ".",
+             call. = FALSE)
+      }
+      pairs$value[match(key_order, pairs$key)]
+    }
+
+    ids <- get_annotation(id_col, labels, label_order)
+    supplied <- !is.na(ids)
+    if (anyDuplicated(ids[supplied])) {
+      stop(id_col, " must identify distinct ", level, " labels.",
+           call. = FALSE)
+    }
+
+    # Allocate unused IDs only for types without a supplied ID.
+    if (any(!supplied)) {
+      free_ids <- setdiff(seq_along(label_order), as.character(ids[supplied]))
+      ids[!supplied] <- head(free_ids, sum(!supplied))
+    }
+
+    colors <- as.character(get_annotation(color_col, labels, label_order))
+    if (anyNA(colors)) {
+      defaults <- varibow(length(label_order))
+      colors[is.na(colors)] <- defaults[is.na(colors)]
+    }
+
+    idx <- match(out_labels, label_order)
+    cluster_info[[label_col]] <- out_labels
+    cluster_info[[id_col]]    <- ids[idx]
+    cluster_info[[color_col]] <- colors[idx]
+
+    if (extra_col %in% names(source_info)) {
+      extra_annotations[[extra_col]] <- get_annotation(
+        extra_col, leaf_keys, all_clusters
+      )
+    }
+  }
+
+  # The hierarchy annotations are complete, so auto_annotate() will not
+  # regenerate their IDs or colors.
   cluster_info <- auto_annotate(cluster_info)
+
+  for (nm in names(extra_annotations)) {
+    cluster_info[[nm]] <- extra_annotations[[nm]]
+  }
+  ####################################################
+  ###       END SECTION ON CLUSTER_INFO          #####
+  ####################################################
   
+
   ##########################
   # Subsample vector
   print("... define subsampling, if any.")
+
+    # Resolve obs grouping columns separately from the annotation table.
+  for (level in hierarchy) {
+    requested_col <- hierarchy_old[[level]]
+    label_col <- paste0(level, "_label")
+    saved_labels <- unique(as.character(cluster_info[[label_col]]))
+
+    candidates <- unique(c(requested_col, label_col, level))
+    if (level == "cluster") {
+      candidates <- unique(c(candidates, "cluster_id_label", "cluster_id"))
+    }
+    candidates <- candidates[candidates %in% names(metadata)]
+
+    matches <- vapply(candidates, function(nm) {
+      values <- as.character(metadata[[nm]])
+      length(values) > 0L && !anyNA(values) &&
+        all(values %in% saved_labels)
+    }, logical(1))
+
+    if (!any(matches)) {
+      stop(
+        "No obs column for '", level,
+        "' matches the labels in cluster_info$", label_col,
+        ". Columns checked: ",
+        if (length(candidates)) paste(candidates, collapse = ", ") else "(none)",
+        ". Example saved labels: ",
+        paste(head(saved_labels, 3L), collapse = ", "),
+        call. = FALSE
+      )
+    }
+
+    hierarchy_old[[level]] <- candidates[which(matches)[1L]]
+  }
+
+  leaf_col <- hierarchy_old[[hierarchy[[1L]]]]
+  cluster_vector <- metadata[[leaf_col]]
+
   set.seed(seed)
   keep_sample <- subsampleCells(cluster_vector, subsample, seed = seed)
   
@@ -2523,4 +2708,200 @@ rd_PCA <- function(norm.dat, select.genes = row.names(norm.dat), select.cells = 
     }))
   }
   list(rd.dat = rd.dat, pca = pca)
+}
+
+
+
+
+## New standalone function for updating cluster colors in advance (in obs)
+update_h5ad_obs_colors <- function(adata, column, labels, colors) {
+  stopifnot(
+    is.character(column), length(column) == 1L,
+    !is.na(column), nzchar(column)
+  )
+
+  labels <- as.character(labels)
+  colors <- trimws(as.character(colors))
+
+  if (!length(labels) || anyNA(labels) || any(!nzchar(labels)) ||
+      anyDuplicated(labels)) {
+    stop("labels must contain unique, nonempty cell-type names.", call. = FALSE)
+  }
+  if (length(colors) != length(labels) || anyNA(colors) ||
+      any(!nzchar(colors))) {
+    stop("Supply one color per label, in the same order.", call. = FALSE)
+  }
+
+  rgba <- grDevices::col2rgb(colors, alpha = TRUE)
+  if (any(rgba[4L, ] != 255L)) {
+    stop("Supply opaque colors only.", call. = FALSE)
+  }
+  hex <- grDevices::rgb(
+    rgba[1L, ], rgba[2L, ], rgba[3L, ], maxColorValue = 255
+  )
+
+  # Accept raw Python AnnData or the wrapper from anndata::read_h5ad().
+  wrapped <- inherits(adata, "AnnDataR6")
+  py_adata <- if (wrapped) adata$.get_py_object() else adata
+
+  if (!inherits(py_adata, "python.builtin.object")) {
+    stop("Pass a Python AnnData or anndata::read_h5ad() object.", call. = FALSE)
+  }
+
+  # Run pandas operations in Python regardless of the input's convert setting.
+  helpers <- reticulate::py_run_string("
+import numpy as np
+
+def obs_values(ad, column):
+    if ad.isbacked:
+        raise ValueError('Pass an in-memory subset; call to_memory() first.')
+    if column not in ad.obs.columns:
+        raise ValueError('Column not found in obs: ' + column)
+    for suffix in ('_label', '_id', '_color'):
+        if column + suffix in ad.obs.columns:
+            raise ValueError('Destination column already exists: ' + column + suffix)
+    values = ad.obs[column]
+    if values.isna().any():
+        raise ValueError('Missing labels in obs column: ' + column)
+    return values.astype(str).tolist()
+
+def set_obs_colors(ad, column, ids, colors):
+    import numpy as np
+
+    pos = ad.obs.columns.get_loc(column)
+    obs = ad.obs.rename(columns={column: column + '_label'})
+    obs.insert(pos + 1, column + '_id', np.asarray(ids, dtype=np.int32))
+    obs.insert(pos + 2, column + '_color', colors)
+    ad.obs = obs
+
+", local = TRUE, convert = FALSE)
+
+  cell_labels <- as.character(unlist(
+    reticulate::py_to_r(helpers$obs_values(py_adata, column)),
+    use.names = FALSE
+  ))
+  ids <- match(cell_labels, labels)
+
+  if (anyNA(ids)) {
+    missing <- unique(cell_labels[is.na(ids)])
+    stop("No label/color mapping for: ",
+         paste(head(missing, 10L), collapse = ", "), call. = FALSE)
+  }
+
+  out <- adata$copy()
+  py_out <- if (wrapped) out$.get_py_object() else out
+
+  invisible(helpers$set_obs_colors(
+    py_out, column, as.list(ids), as.list(hex[ids])
+  ))
+  return(out)
+}
+
+## Same function but designed for updating cluster_info only
+update_h5ad_cluster_info <- function(adata, column, labels, colors) {
+  stopifnot(is.character(column), length(column) == 1L,
+            !is.na(column), nzchar(column))
+  labels <- as.character(labels)
+  colors <- trimws(as.character(colors))
+  if (!length(labels) || anyNA(labels) || any(!nzchar(labels)) ||
+      anyDuplicated(labels)) {
+    stop("labels must contain unique, nonempty cell-type names.", call. = FALSE)
+  }
+  if (length(colors) != length(labels) || anyNA(colors) || any(!nzchar(colors))) {
+    stop("Supply one color per label, in the same order.", call. = FALSE)
+  }
+  rgba <- grDevices::col2rgb(colors, alpha = TRUE)
+  if (any(rgba[4L, ] != 255L)) stop("Supply opaque colors only.", call. = FALSE)
+  hex <- grDevices::rgb(rgba[1L, ], rgba[2L, ], rgba[3L, ], maxColorValue = 255)
+
+  wrapped <- inherits(adata, "AnnDataR6")
+  py_ad <- if (wrapped) adata$.get_py_object() else adata
+  if (!inherits(py_ad, "python.builtin.object")) {
+    stop("Pass a Python AnnData or anndata::read_h5ad() object.", call. = FALSE)
+  }
+
+  helpers <- reticulate::py_run_string("
+def build_cluster_info(ad, column, labels, colors):
+    import numpy as np
+    import pandas as pd
+    import re
+
+    def level_name(key):
+        return 'cluster' if key == 'cluster_id_label' else re.sub(r'_(label|id)$', '', str(key))
+
+    def aliases(level, preferred):
+        result = [preferred, level + '_label', level]
+        if level == 'cluster':
+            result += ['cluster_id_label', 'cluster_id']
+        return list(dict.fromkeys(result))
+
+    def text_values(values, name):
+        if values.isna().any():
+            raise ValueError('Missing labels in ' + name)
+        values = values.astype(str)
+        if (values.str.strip() == '').any():
+            raise ValueError('Blank labels in ' + name)
+        return values
+
+    if ad.isbacked:
+        raise ValueError('Pass an in-memory subset; call to_memory() first.')
+    level = level_name(column)
+    obs_col = next((k for k in aliases(level, column) if k in ad.obs), None)
+    if obs_col is None:
+        raise ValueError('No matching obs column for ' + column)
+    observed = text_values(ad.obs[obs_col], 'obs.' + obs_col)
+    ids = {label: i for i, label in enumerate(labels, start=1)}
+    palette = dict(zip(labels, colors))
+    missing = [v for v in pd.unique(observed) if v not in ids]
+    if missing:
+        raise ValueError('No label/color mapping for: ' + ', '.join(missing[:10]))
+
+    embedded = ad.uns.get('cluster_info')
+    if embedded is None:
+        hierarchy = ad.uns.get('hierarchy')
+        keys = sorted(hierarchy, key=hierarchy.get, reverse=True) if hierarchy else [column]
+        if level not in [level_name(k) for k in keys]:
+            keys.append(column)
+        fields = {}
+        for key in keys:
+            lev = level_name(key)
+            preferred = obs_col if lev == level else key
+            src = next((k for k in aliases(lev, preferred) if k in ad.obs), None)
+            if src is None:
+                raise ValueError('No matching obs column for hierarchy level ' + lev)
+            fields[lev + '_label'] = text_values(ad.obs[src], 'obs.' + src).to_numpy()
+        table = pd.DataFrame(fields, dtype=object).drop_duplicates().reset_index(drop=True)
+    else:
+        table = pd.DataFrame(embedded).copy()
+        if table.empty or not table.columns.is_unique:
+            raise ValueError('uns.cluster_info must have rows and unique column names.')
+
+    label_col = level + '_label'
+    # Match the existing display labels before considering legacy aliases.
+    candidates = [k for k in aliases(level, label_col) if k in table]
+    src = candidates[0] if candidates else None
+    if src is None:
+        raise ValueError('uns.cluster_info has no label column for ' + level)
+    values = text_values(table[src], 'uns.cluster_info.' + src)
+    table_labels = set(values)
+    missing_from_table = [v for v in pd.unique(observed) if v not in table_labels]
+    if missing_from_table:
+        raise ValueError('obs labels missing from uns.cluster_info: ' + ', '.join(missing_from_table[:10]))
+    unmapped = [v for v in pd.unique(values) if v not in ids]
+    if unmapped:
+        raise ValueError('Supply colors for all labels in the embedded table, including: ' + ', '.join(unmapped[:10]))
+    table[label_col] = pd.Series(values.to_numpy(), index=table.index, dtype=object)
+    table[level + '_id'] = np.asarray([ids[v] for v in values], dtype=np.int32)
+    table[level + '_color'] = pd.Series([palette[v] for v in values], index=table.index, dtype=object)
+    return table
+
+def store_cluster_info(ad, table):
+    ad.uns['cluster_info'] = table
+", local = TRUE, convert = FALSE)
+
+  table <- helpers$build_cluster_info(py_ad, column, as.list(labels), as.list(hex))
+  out <- adata$copy()
+  py_out <- if (wrapped) out$.get_py_object() else out
+  invisible(helpers$store_cluster_info(py_out, table))
+  out
 }
